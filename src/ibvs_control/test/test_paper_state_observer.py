@@ -14,6 +14,7 @@ from ibvs_control.paper_state_observer import (
     STATE_DIM,
     V_R_SLICE,
     InterceptionState18,
+    NonpositiveDepthError,
     ObserverConfig,
     ObserverNoise,
     PaperStateObserver,
@@ -756,3 +757,102 @@ def test_maneuver_noise_requires_finite_nonnegative_density(density):
         PaperStateObserver(noise=ObserverNoise(
             target_accel_noise_density_m2_s3=density,
         ))
+
+
+def test_position_recovery_maps_covariance_and_preserves_other_states():
+    observer = PaperStateObserver(ObserverConfig(
+        camera_position_b_m=(0.14, -0.03, 0.05),
+    ))
+    observer.initialize_from_image(
+        (0.97, 0.04, -0.12, 0.06), (0.1, -0.05), 0.02,
+        (1.2, 0.3, -0.1), (0.01, -0.02, 0.03), (0.02, 0.01, -0.03),
+    )
+    # Include pose/velocity correlations to check their recovery mapping.
+    factor = np.eye(STATE_DIM) * 0.01
+    factor[V_R_SLICE, Q_SLICE] = 0.003
+    _, geometry = observer._geometric_state(observer.x)
+    observer.P = geometry @ factor @ factor.T @ geometry.T
+    before = observer.snapshot()
+    measurement = np.array((0.12, -0.04, 2.0))
+
+    def recover_mean(state, measured):
+        recovered = state.copy()
+        ray = np.array((measured[0], measured[1], 1.0))
+        recovered[P_R_SLICE] = -_quaternion_to_rotation(state[Q_SLICE]) @ (
+            observer._camera_position_b
+            + observer._r_c_to_b @ (measured[2] * ray)
+        )
+        recovered[Q_SLICE] /= np.linalg.norm(recovered[Q_SLICE])
+        recovered[IMAGE_SLICE] = _project_state(observer, recovered)
+        return recovered
+
+    J = _numerical_jacobian(
+        lambda state: recover_mean(state, measurement),
+        before.state.as_vector(),
+    )
+    B = _numerical_jacobian(
+        lambda measured: recover_mean(before.state.as_vector(), measured),
+        measurement,
+    )
+    uncertainty = np.diag(
+        [observer.noise.image_noise_std ** 2] * 2
+        + [observer.noise.initial_position_std_m ** 2]
+    )
+    after = observer.correct_delayed_image(
+        measurement[:2], recovery_depth_m=measurement[2],
+    )
+    assert after.state.as_vector() == pytest.approx(
+        recover_mean(before.state.as_vector(), measurement), abs=1e-12,
+    )
+    assert after.covariance == pytest.approx(
+        J @ before.covariance @ J.T + B @ uncertainty @ B.T, abs=1e-10,
+    )
+    preserved = np.r_[0:4, 7:10, 12:18]
+    assert after.state.as_vector()[preserved] == pytest.approx(
+        before.state.as_vector()[preserved], abs=1e-15,
+    )
+    assert after.covariance[np.ix_(preserved, preserved)] == pytest.approx(
+        before.covariance[np.ix_(preserved, preserved)], abs=1e-15,
+    )
+    _assert_geometric_state(observer)
+
+
+def test_delayed_position_recovery_replays_and_rolls_back_failed_replay():
+    observers = [PaperStateObserver(ObserverConfig(
+        camera_position_b_m=(0.14, 0.0, 0.0),
+    )) for _ in range(2)]
+    for observer in observers:
+        observer.initialize_from_image(
+            (1.0, 0.0, 0.0, 0.0), (0.1, -0.05), 1.0,
+            (2.0, 0.3, 0.0),
+        )
+    delayed, reference = observers
+    sample = ((0.01, -0.02, 0.03), (0.1, 0.0, GRAVITY), 0.005)
+    capture_ns = 1_010_000_000
+    for index in range(4):
+        if index == 2:
+            reference.correct_delayed_image(
+                (0.11, -0.04), recovery_depth_m=2.0,
+            )
+        reference.predict(*sample)
+        delayed.predict(*sample, timestamp_ns=1_000_000_000 + index * 5_000_000)
+    delayed.complete_dkf_cycle()
+    before = delayed.snapshot()
+    with pytest.raises(NonpositiveDepthError):
+        delayed.correct_delayed_image(
+            (0.11, -0.04), capture_timestamp_ns=capture_ns,
+            recovery_depth_m=0.001,
+        )
+    assert delayed.snapshot().state == before.state
+    assert delayed.P == pytest.approx(before.covariance)
+    assert delayed.correction_count == before.correction_count
+
+    delayed.correct_delayed_image(
+        (0.11, -0.04), capture_timestamp_ns=capture_ns,
+        recovery_depth_m=2.0,
+    )
+    assert delayed.snapshot().state.as_vector() == pytest.approx(reference.x)
+    assert delayed.P == pytest.approx(reference.P)
+    assert delayed.prediction_count == 4
+    assert delayed.correction_count == 1
+    _assert_geometric_state(delayed)

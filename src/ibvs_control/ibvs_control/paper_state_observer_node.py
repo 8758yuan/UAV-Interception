@@ -20,7 +20,7 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
-from std_msgs.msg import Empty
+from std_msgs.msg import Bool, Empty
 
 from ibvs_control.frames import (
     frd_to_flu,
@@ -29,6 +29,7 @@ from ibvs_control.frames import (
 )
 from ibvs_control.paper_state_observer import (
     InterceptionState18,
+    NonpositiveDepthError,
     ObserverConfig,
     ObserverNoise,
     ObserverSnapshot,
@@ -90,6 +91,10 @@ class PaperStateObserverNode(Node):
             self.get_parameter('require_range_bootstrap').value
         )
         self.bootstrap_max_age_s = self._positive('bootstrap_max_age_s')
+        self.recovery_target_diameter_m = self._positive(
+            'recovery_target_diameter_m'
+        )
+        self.contact_confirmed = False
         # Paper x(0) belongs to the beginning of interception, after takeoff
         # and a safe visual lock.  Do not let pre-flight/search imagery create
         # an estimate that is already stale when rate control starts.
@@ -103,6 +108,7 @@ class PaperStateObserverNode(Node):
             tuple[int, np.ndarray, np.ndarray]
         ] = []
         self.pending_feature: Optional[VisionFeature] = None
+        self.latest_feature: Optional[VisionFeature] = None
         self.last_imu_timestamp_us: Optional[int] = None
         self.last_queued_imu_timestamp_us: Optional[int] = None
         self.timesync_offset_us: Optional[int] = None
@@ -159,6 +165,12 @@ class PaperStateObserverNode(Node):
             self._bootstrap_callback,
             10,
         )
+        self.create_subscription(
+            Bool,
+            str(self.get_parameter('target_contact_topic').value),
+            self._contact_callback,
+            10,
+        )
         dkf_update_rate_hz = self._positive('dkf_update_rate_hz')
         self.create_timer(1.0 / dkf_update_rate_hz, self._dkf_callback)
         self.get_logger().info(
@@ -187,6 +199,10 @@ class PaperStateObserverNode(Node):
             'bootstrap_topic', '/interception/observer/bootstrap'
         )
         self.declare_parameter('bootstrap_max_age_s', 0.5)
+        self.declare_parameter('recovery_target_diameter_m', 0.35)
+        self.declare_parameter(
+            'target_contact_topic', '/interception/target/green_confirmed'
+        )
         # The 12 m depth prior matches the nominal experiment geometry. It is
         # deliberately a parameter, not a target-world-state subscription.
         self.declare_parameter('initial_camera_depth_m', 12.0)
@@ -233,6 +249,8 @@ class PaperStateObserverNode(Node):
         self.reset_requested_ns = self.get_clock().now().nanoseconds
         self.pending_imu_samples.clear()
         self.pending_feature = None
+        self.latest_feature = None
+        self.contact_confirmed = False
         self.last_imu_timestamp_us = None
         self.last_queued_imu_timestamp_us = None
         self.last_error = ''
@@ -276,6 +294,7 @@ class PaperStateObserverNode(Node):
 
     def _feature_callback(self, message: VisionFeature) -> None:
         self.image_update_count += 1
+        self.latest_feature = message
         image_xy = (float(message.x_norm), float(message.y_norm))
         try:
             if not self.observer.initialized:
@@ -437,6 +456,16 @@ class PaperStateObserverNode(Node):
             )
             self._publish(snapshot, 'image_corrected_capture_time')
         except (RuntimeError, ValueError, np.linalg.LinAlgError) as error:
+            if isinstance(error, NonpositiveDepthError):
+                try:
+                    snapshot = self._recover_position()
+                    if snapshot is not None:
+                        self._publish(snapshot, 'position_recovered_from_size')
+                        return
+                except (
+                    RuntimeError, ValueError, np.linalg.LinAlgError,
+                ) as recovery_error:
+                    error = recovery_error
             reason = str(error)
             self._log_error_once(reason)
             self._publish(
@@ -444,6 +473,35 @@ class PaperStateObserverNode(Node):
                 reason,
                 valid=False,
             )
+
+    def _contact_callback(self, message: Bool) -> None:
+        if message.data:
+            self.contact_confirmed = True
+
+    def _recover_position(self) -> Optional[ObserverSnapshot]:
+        """Recover position after depth crosses zero, before impact."""
+        feature = self.latest_feature
+        if self.contact_confirmed or feature is None or not feature.valid:
+            return None
+        if self.timesync_offset_us is None:
+            return None
+        width = float(feature.width_norm)
+        if not math.isfinite(width) or width <= 0.0:
+            return None
+        capture_ns = (
+            _stamp_ns(feature.capture_stamp) - self.timesync_offset_us * 1000
+        )
+        # Include successful substeps preceding the failed IMU sample.
+        self.observer.complete_dkf_cycle()
+        self.observer.correct_delayed_image(
+            (feature.x_norm, feature.y_norm),
+            capture_timestamp_ns=capture_ns,
+            recovery_depth_m=self.recovery_target_diameter_m / width,
+        )
+        self.pending_feature = None
+        self._predict_pending_imu()
+        self.observer.complete_dkf_cycle()
+        return self.observer.snapshot()
 
     def _imu_callback(self, message: SensorCombined) -> None:
         if not self.observer.initialized:
@@ -467,13 +525,13 @@ class PaperStateObserverNode(Node):
     def _predict_pending_imu(self) -> None:
         """Integrate all IMU samples accumulated in this DKF period."""
         while self.pending_imu_samples:
-            timestamp_us, gyro_b, accel_b = self.pending_imu_samples.pop(0)
+            timestamp_us, gyro_b, accel_b = self.pending_imu_samples[0]
             if self.last_imu_timestamp_us is None:
                 self.last_imu_timestamp_us = timestamp_us
+                self.pending_imu_samples.pop(0)
                 continue
             dt_s = (timestamp_us - self.last_imu_timestamp_us) * 1e-6
             interval_start_ns = self.last_imu_timestamp_us * 1000
-            self.last_imu_timestamp_us = timestamp_us
             if dt_s <= 0.0:
                 raise ValueError(
                     f'dt_s must be positive, got {dt_s}'
@@ -490,12 +548,15 @@ class PaperStateObserverNode(Node):
                     timestamp_ns=interval_start_ns,
                 )
                 interval_start_ns += int(round(maximum_dt_s * 1e9))
+                self.last_imu_timestamp_us = interval_start_ns // 1000
                 remaining_s -= maximum_dt_s
             if remaining_s > 0.0:
                 self.observer.predict(
                     gyro_b, accel_b, remaining_s,
                     timestamp_ns=interval_start_ns,
                 )
+            self.last_imu_timestamp_us = timestamp_us
+            self.pending_imu_samples.pop(0)
 
     def _publish(
         self,

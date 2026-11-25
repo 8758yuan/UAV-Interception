@@ -17,7 +17,7 @@ vision_interception_coordinator:
 
     # 视觉加速度距离权重L(m)：原视觉项乘以(1+r_c/L)，r_c为相机到目标距离。
     # L越小增强越强；10m仅为初始配置，不保证10m内视觉项占主导。
-    visual_l_m: 8.0
+    visual_l_m: 100.0
 
     # 论文式(12)的Barrier边界k_b，本项目用角度配置：
     # k_b=1-cos(safe_los_angle_deg)。数值减小可让控制器更早抑制目标偏移。

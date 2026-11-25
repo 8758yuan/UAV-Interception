@@ -20,6 +20,10 @@ GYRO_BIAS_SLICE = slice(12, 15)
 ACCEL_BIAS_SLICE = slice(15, 18)
 
 
+class NonpositiveDepthError(ValueError):
+    """The estimated target has reached or crossed the camera plane."""
+
+
 @dataclass(frozen=True)
 class InterceptionState18:
     """Named representation of x=[q,p_r,v_r,p_bar_i,b_gyr,b_acc]."""
@@ -404,10 +408,15 @@ class PaperStateObserver:
         image_xy: Sequence[float],
         *,
         capture_timestamp_ns: int | None = None,
+        recovery_depth_m: float | None = None,
     ) -> ObserverSnapshot:
-        """Correct the nearest IMU boundary, or x[k-D] for untimed callers."""
+        """Correct at capture time; optionally replace a failed depth prior."""
         delay_steps = self.config.dkf_delay_steps
         if delay_steps == 0 and capture_timestamp_ns is None:
+            if recovery_depth_m is not None:
+                return self._recover_current_position(
+                    image_xy, recovery_depth_m,
+                )
             return self._correct_current_image(image_xy)
         if self._pending_predictions:
             raise RuntimeError(
@@ -439,7 +448,10 @@ class PaperStateObserver:
                 oldest = self._dkf_history[0]
                 self.x = oldest.prior_x.copy()
                 self.P = oldest.prior_covariance.copy()
-            self._correct_current_image(image_xy)
+            if recovery_depth_m is None:
+                self._correct_current_image(image_xy)
+            else:
+                self._recover_current_position(image_xy, recovery_depth_m)
 
             replay_x, replay_covariance = self._require_state()
             for cycle in self._dkf_history:
@@ -554,6 +566,48 @@ class PaperStateObserver:
         self.correction_count += 1
         return self.snapshot()
 
+    def _recover_current_position(
+        self, image_xy: Sequence[float], depth_m: float,
+    ) -> ObserverSnapshot:
+        """Replace only position, mapping its new geometric uncertainty too."""
+        x, covariance = self._require_state()
+        image = _finite_vector(image_xy, 2, 'image_xy')
+        if not math.isfinite(depth_m) or depth_m <= 0.0:
+            raise ValueError('recovery depth must be finite and positive')
+        ray = np.array((image[0], image[1], 1.0))
+        offset_b = self._camera_position_b + self._r_c_to_b @ (depth_m * ray)
+        rotation = _quaternion_to_rotation(x[Q_SLICE])
+        recovered = x.copy()
+        recovered[P_R_SLICE] = -rotation @ offset_b
+
+        transform = np.eye(STATE_DIM)
+        transform[P_R_SLICE, :] = 0.0
+        transform[P_R_SLICE, Q_SLICE] = np.column_stack([
+            -derivative @ offset_b
+            for derivative in _rotation_derivatives(x[Q_SLICE])
+        ])
+        recovered_covariance = transform @ covariance @ transform.T
+        measurement_jacobian = -rotation @ self._r_c_to_b @ np.array((
+            (depth_m, 0.0, image[0]),
+            (0.0, depth_m, image[1]),
+            (0.0, 0.0, 1.0),
+        ))
+        # Reuse the existing image noise and position-prior depth uncertainty.
+        measurement_covariance = np.diag(
+            [self.noise.image_noise_std ** 2] * 2
+            + [self.noise.initial_position_std_m ** 2]
+        )
+        recovered_covariance[P_R_SLICE, P_R_SLICE] += (
+            measurement_jacobian @ measurement_covariance
+            @ measurement_jacobian.T
+        )
+        recovered, geometry = self._geometric_state(recovered)
+        self.x = recovered
+        self.P = geometry @ recovered_covariance @ geometry.T
+        self.innovation_norm = float(np.linalg.norm(image - x[IMAGE_SLICE]))
+        self.correction_count += 1
+        return self.snapshot()
+
     def _predict_arrays(
         self,
         x: np.ndarray,
@@ -578,9 +632,10 @@ class PaperStateObserver:
         )
         depth_m = float(target_c[2])
         if not math.isfinite(depth_m) or depth_m <= 0.0:
-            raise ValueError(
-                'estimated target depth is invalid or behind camera'
+            error = (
+                NonpositiveDepthError if math.isfinite(depth_m) else ValueError
             )
+            raise error('estimated target depth is invalid or behind camera')
         image = target_c[:2] / depth_m
         projection = np.array(
             ((1.0, 0.0, -image[0]), (0.0, 1.0, -image[1]))
