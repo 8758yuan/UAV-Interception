@@ -139,7 +139,6 @@ def test_flight_gains_have_finite_positive_axis_configuration() -> None:
         gains = parameters[name]
         assert len(gains) == 3
         assert all(math.isfinite(value) and value > 0.0 for value in gains)
-    assert math.isfinite(parameters['visual_l_m']) and parameters['visual_l_m'] > 0.0
 
 
 def test_observer_uses_only_onboard_imu_attitude_and_image() -> None:
@@ -203,7 +202,6 @@ def test_paper_design_parameters_have_one_configuration_source() -> None:
         'paper_k1',
         'velocity_gain',
         'v_c',
-        'visual_l_m',
         'position_gain',
         'safe_los_angle_deg',
         'designed_los_pitch_deg',
