@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/IbvsCameraView">
+    <file>IbvsCameraView.qml</file>
+  </qresource>
+</RCC>

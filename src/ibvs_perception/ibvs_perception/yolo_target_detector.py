@@ -1,6 +1,7 @@
 """Publish the existing VisionFeature interface from YOLO bounding boxes."""
 
 from collections import deque
+import json
 import math
 from pathlib import Path
 import time
@@ -17,7 +18,7 @@ from rclpy.qos import (
     ReliabilityPolicy,
 )
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import Empty
+from std_msgs.msg import Empty, String
 
 from ibvs_perception.camera_geometry import (
     CameraIntrinsics,
@@ -130,6 +131,9 @@ class YoloTargetDetector(Node):
         )
         self.feature_pub = self.create_publisher(
             VisionFeature, str(self.get_parameter('feature_topic').value), 10
+        )
+        self.detection_pub = self.create_publisher(
+            String, '/interception/vision/detections', sensor_qos
         )
         self.debug_pub = None
         if bool(self.get_parameter('publish_debug_image').value):
@@ -276,6 +280,7 @@ class YoloTargetDetector(Node):
         )
         self.delayed_features.append((release_ns, feature))
         self._publish_ready_features()
+        self._publish_detection(message, selected, fps)
         if (
             self.debug_pub is not None
             and self.debug_pub.get_subscription_count() > 0
@@ -285,6 +290,25 @@ class YoloTargetDetector(Node):
                 self._publish_debug_image(frame, message, selected, fps)
             except (CvBridgeError, RuntimeError, ValueError) as error:
                 self.get_logger().warning(f'YOLO debug image skipped: {error}')
+
+    def _publish_detection(self, source: Image, selected, fps: float) -> None:
+        box = []
+        if selected is not None:
+            box = [
+                selected.x1 / source.width,
+                selected.y1 / source.height,
+                (selected.x2 - selected.x1) / source.width,
+                (selected.y2 - selected.y1) / source.height,
+            ]
+        message = String()
+        message.data = json.dumps({
+            'capture_ns': _stamp_to_nanoseconds(source.header.stamp),
+            'box': box,
+            'label': self.target_class,
+            'confidence': selected.confidence if selected is not None else 0.0,
+            'fps': fps,
+        })
+        self.detection_pub.publish(message)
 
     def _publish_debug_image(
         self, frame: object, source: Image, selected, fps: float

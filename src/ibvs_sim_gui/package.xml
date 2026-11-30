@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>ibvs_sim_gui</name>
+  <version>0.1.0</version>
+  <description>Independent camera imagery and detection overlays for Gazebo.</description>
+  <maintainer email="yuan@example.com">yuan</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>gz-gui8</depend>
+  <depend>gz-transport13</depend>
+  <depend>gz-plugin2</depend>
+  <depend>qtbase5-dev</depend>
+  <depend>qtdeclarative5-dev</depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

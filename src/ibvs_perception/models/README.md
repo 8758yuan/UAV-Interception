@@ -31,7 +31,8 @@ python scripts/train_balloon_yolo26n.py \
 # For the first run; later runs receive a numbered output directory.
 cp results/perception/balloon_yolo26n/weights/best.pt \
   src/ibvs_perception/models/balloon_yolo26n.pt
-colcon build --symlink-install --packages-select ibvs_perception ibvs_sim
+python /usr/bin/colcon build --symlink-install \
+  --packages-select ibvs_sim_gui ibvs_perception ibvs_sim
 ```
 
 Training retains the previous recipe: up to 80 epochs, batch size 4, and seed

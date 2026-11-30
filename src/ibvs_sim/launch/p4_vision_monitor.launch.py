@@ -116,7 +116,13 @@ def generate_launch_description() -> LaunchDescription:
             camera_image_gz + ['@sensor_msgs/msg/Image[gz.msgs.Image'],
             camera_info_gz
             + ['@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo'],
+            '/interception/vision/detections@std_msgs/msg/String]gz.msgs.StringMsg',
         ],
+        parameters=[{
+            'qos_overrides./interception/vision/detections.subscription.reliability': 'best_effort',
+            'qos_overrides./interception/vision/detections.subscription.history': 'keep_last',
+            'qos_overrides./interception/vision/detections.subscription.depth': 1,
+        }],
         remappings=[
             (camera_image_gz, '/camera/image_raw'),
             (camera_info_gz, '/camera/camera_info'),
