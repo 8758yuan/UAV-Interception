@@ -1,5 +1,8 @@
 # IBVS 恒定接近速度分量：实现与稳定性复核
 
+本页记录 H 圆锥基线及现有接近律。在线已改用 P 的 PS-LOS 视线项，
+其公式、参数含义和验证边界见 [PS-LOS 改进](planar_sector_los.md)。
+
 依据：项目本地论文 *High-Speed Interception Multicopter Control by
 Image-Based Visual Servoing*，正文式 (12)–(29) 和附录式 (37)–(43)。
 速度参考使用完整导数；固定相机的安装偏移补偿见第 2、5 节。保留 SO(3) 姿态反馈、

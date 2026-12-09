@@ -99,7 +99,9 @@ class VisionInterceptionCoordinator(OffboardTakeoff):
         self._declare_visual_parameters()
         self._validate_activation()
         safe_angle_deg = self._float_parameter('safe_los_angle_deg')
-        self.k_b = 1.0 - math.cos(math.radians(safe_angle_deg))
+        if not 0.0 < safe_angle_deg < 90.0:
+            raise ValueError('safe_los_angle_deg must be within (0, 90)')
+        self.k_b = math.sin(math.radians(safe_angle_deg))
         self.paper_config = OuterLoopConfig(
             k1=self._float_parameter('paper_k1'),
             velocity_gain=tuple(self.get_parameter('velocity_gain').value),
@@ -108,6 +110,7 @@ class VisionInterceptionCoordinator(OffboardTakeoff):
             k_b=self.k_b,
             mass_kg=self._float_parameter('mass_kg'),
             thrust_max_n=self._float_parameter('thrust_max_n'),
+            planar_sector=True,
         )
         self.paper_config.validate()
         drag_coefficients = np.asarray(
@@ -176,9 +179,7 @@ class VisionInterceptionCoordinator(OffboardTakeoff):
         self.bootstrap_sent = False
         self.last_range_reason = ''
         self.range_block_reason = 'waiting_for_size_measurement'
-        # The configured pitch is positive from body-forward toward body-up.
-        # The camera-centre trial uses zero so the controlled LOS and the
-        # camera optical axis are the same physical impact line.
+        # Pitch sets the acquisition reference; PS-LOS uses the camera plane.
         designed_pitch = math.radians(
             self._float_parameter('designed_los_pitch_deg')
         )
@@ -414,7 +415,7 @@ class VisionInterceptionCoordinator(OffboardTakeoff):
         self.declare_parameter('hover_thrust_normalized', 0.5219057941)
         self.declare_parameter('thrust_curve_exponent', 2.0)
         self.declare_parameter('actuator_minimum_fraction', 0.15)
-        self.declare_parameter('safe_los_angle_deg', 60.0)
+        self.declare_parameter('safe_los_angle_deg', 52.4)
         self.declare_parameter('paper_k1', 0.05)
         self.declare_parameter('velocity_gain', [0.8, 0.8, 3.0])
         self.declare_parameter('v_c', 0.5)
@@ -740,6 +741,7 @@ class VisionInterceptionCoordinator(OffboardTakeoff):
                         self.paper_config,
                         drag_force_e=drag_force_e,
                         camera_position_b_m=self.camera_position_b_m,
+                        camera_to_body_rotation=self.camera_to_body_rotation,
                     )
                     self.last_outer_ns = now_ns
                 else:

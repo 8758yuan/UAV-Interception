@@ -1,4 +1,4 @@
-"""SO(3) interception controller with a constant closing-speed reference."""
+"""SO(3) interception with conic or planar-sector LOS regulation."""
 
 from dataclasses import dataclass
 import math
@@ -16,6 +16,9 @@ class OuterLoopConfig:
     with the componentwise position feedback in the velocity error equation.
     velocity_gain contains the positive ENU x/y/z velocity error gains.
     v_c is the positive constant closing-speed component in m/s.
+    planar_sector selects P's longitudinal barrier and lateral centering.
+    k_b is sin(longitudinal half-angle) for PS-LOS, or 1-cos(cone angle)
+    for the H baseline.
     """
 
     k1: float
@@ -26,6 +29,7 @@ class OuterLoopConfig:
     gravity_m_s2: float = 9.80665
     position_gain: tuple[float, float, float] = (1.0, 1.0, 1.0)
     v_c: float = 0.5
+    planar_sector: bool = False
 
     def validate(self) -> None:
         """Reject nonphysical gains and limits."""
@@ -44,6 +48,8 @@ class OuterLoopConfig:
             raise ValueError('velocity_gain components must be positive')
         if not 0.0 < self.k_b < 2.0:
             raise ValueError('k_b must be within (0, 2)')
+        if self.planar_sector and self.k_b >= 1.0:
+            raise ValueError('PS-LOS k_b must be within (0, 1)')
         if not math.isfinite(self.thrust_max_n) or self.thrust_max_n <= 0.0:
             raise ValueError('thrust_max_n must be finite and positive')
         if not math.isfinite(self.gravity_m_s2) or self.gravity_m_s2 <= 0.0:
@@ -52,7 +58,7 @@ class OuterLoopConfig:
 
 @dataclass(frozen=True)
 class OuterLoopResult:
-    """Outputs frozen by the 50 Hz collinear outer loop."""
+    """Outer-loop outputs; z1 is signed longitudinal error for PS-LOS."""
 
     z1: float
     z2_e: np.ndarray
@@ -112,8 +118,13 @@ def compute_outer_loop(
     target_acceleration_e: Sequence[float] = (0.0, 0.0, 0.0),
     drag_force_e: Sequence[float] = (0.0, 0.0, 0.0),
     camera_position_b_m: Sequence[float] = (0.0, 0.0, 0.0),
+    camera_to_body_rotation: Sequence[Sequence[float]] = (
+        (0.0, 0.0, 1.0),
+        (-1.0, 0.0, 0.0),
+        (0.0, -1.0, 0.0),
+    ),
 ) -> OuterLoopResult:
-    """Evaluate body-origin interception with a fixed, offset camera."""
+    """Evaluate interception with H's cone or P's camera-aligned PS-LOS."""
     config.validate()
     p_r = _vector3(p_r_e, 'p_r_e')
     v_r = _vector3(v_r_e, 'v_r_e')
@@ -131,12 +142,29 @@ def compute_outer_loop(
     camera_distance_m = float(np.linalg.norm(-p_r - camera_offset_e))
     if camera_distance_m <= 1e-6:
         raise ValueError('camera distance is too small for the controller')
-    # Unit-vector roundoff must not put an aligned LOS outside its domain.
-    z1 = 1.0 - float(np.clip(n_td @ n_t, -1.0, 1.0))
+    if config.planar_sector:
+        camera_to_body = _rotation3(
+            camera_to_body_rotation, 'camera_to_body_rotation',
+        )
+        camera_to_earth = rotation @ camera_to_body
+        longitudinal_axis = camera_to_earth[:, 1]
+        lateral_axis = camera_to_earth[:, 0]
+        # Keep the sign: differentiating a squared absolute error restores it.
+        z1 = float(longitudinal_axis @ n_t)
+        lateral_error = float(lateral_axis @ n_t)
+    else:
+        # Unit-vector roundoff must not invalidate an aligned H baseline.
+        z1 = 1.0 - float(np.clip(n_td @ n_t, -1.0, 1.0))
     denominator = config.k_b**2 - z1**2
-    if z1 < 0.0 or denominator <= 1e-9:
+    if denominator <= 1e-9:
         raise ValueError('LOS error is outside the barrier domain')
     barrier_gain = z1 / denominator
+    if config.planar_sector:
+        visual_gradient = (
+            barrier_gain * longitudinal_axis + lateral_error * lateral_axis
+        )
+    else:
+        visual_gradient = -barrier_gain * n_td
 
     # The reference uses geometric LOS; image LOS remains in the IBVS terms.
     radial_direction = -p_r / distance_m
@@ -147,13 +175,13 @@ def compute_outer_loop(
         - (config.v_c / distance_m) * transverse_velocity
     )
     z2 = v_r - velocity_d
-    projection = -np.eye(3) + np.outer(n_t, n_t)
-    visual_direction = projection @ n_td
+    projection = np.eye(3) - np.outer(n_t, n_t)
+    visual_direction = projection @ visual_gradient
     acceleration_d = (
         velocity_d_dot
         - np.asarray(config.velocity_gain) * z2
         - np.asarray(config.position_gain) * p_r
-        + barrier_gain * config.mass_kg / camera_distance_m * visual_direction
+        + config.mass_kg / camera_distance_m * visual_direction
         + a_target
     )
     gravity = np.array((0.0, 0.0, -config.gravity_m_s2))
@@ -166,7 +194,7 @@ def compute_outer_loop(
     thrust_n = min(max(raw_thrust_n, 0.0), config.thrust_max_n)
     # Exact camera-LOS rotation gradient, including the fixed lever arm.
     los_rotation_gradient = (
-        np.cross(n_td, n_t)
+        np.cross(n_t, visual_gradient)
         + np.cross(camera_offset_e, visual_direction) / camera_distance_m
     )
     reference_depth_m = camera_distance_m + float(camera_offset_e @ n_t)
@@ -178,7 +206,7 @@ def compute_outer_loop(
         * np.cross(camera_offset_e, n_t) / reference_depth_m
     )
     omega1_b = rotation.T @ (
-        barrier_gain * los_rotation_gradient + reference_rate_e
+        los_rotation_gradient + reference_rate_e
     )
     return OuterLoopResult(
         z1=z1,

@@ -15,11 +15,11 @@ vision_interception_coordinator:
     # 减小对应分量可减弱该方向的位置反馈加速度。
     position_gain: [0.3, 0.3, 0.6]
 
-    # 论文式(12)的Barrier边界k_b，本项目用角度配置：
-    # k_b=1-cos(safe_los_angle_deg)。数值减小可让控制器更早抑制目标偏移。
-    safe_los_angle_deg: 30.0
+    # P论文PS-LOS纵向Barrier半角，k_b=sin(angle)，横向采用趋中项。
+    # 当前相机HFOV=120 deg、1280x960，对称面内VFOV半角约52.41 deg。
+    safe_los_angle_deg: 52.4
 
-    # 论文中的设计视线n_td；0 deg表示沿前视相机光轴拦截。
+    # 视觉捕获参考的俯仰角；PS-LOS拦截阶段使用相机对称面。
     designed_los_pitch_deg: 0.0
 
     # 论文式(29)的角速度饱和上限omega_m(rad/s)。
