@@ -6,6 +6,11 @@ vision_interception_coordinator:
     # k1越大，期望接近速度越高；过大会导致接近过快。
     paper_k1: 0.4
 
+    # P论文式(16)/(19)共用的角速度增益c_omega，必须为正。
+    paper_c_omega: 1.0
+    # P式(21)模长推力的显式复现选项；当前低速基准发散，默认保留投影推力。
+    paper_thrust_from_norm: false
+
     # 恒定接近速度分量(m/s)，必须为正；这是参考速度参数，不是速度上限。
     v_c: 2.5
 

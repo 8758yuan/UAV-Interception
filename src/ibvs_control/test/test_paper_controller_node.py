@@ -103,12 +103,16 @@ def test_static_baseline_uses_camera_centre_designed_los() -> None:
 
 
 def test_online_controller_selects_ps_los_and_maps_longitudinal_angle():
-    rclpy.init(args=['--ros-args', '-p', 'safe_los_angle_deg:=45.0'])
+    rclpy.init(args=['--ros-args', '-p', 'safe_los_angle_deg:=45.0',
+                     '-p', 'paper_c_omega:=1.7',
+                     '-p', 'paper_thrust_from_norm:=true'])
     node = None
     try:
         node = VisionInterceptionCoordinator()
         assert node.paper_config.planar_sector
         assert node.k_b == pytest.approx(np.sin(np.pi / 4.0))
+        assert node.paper_config.c_omega == pytest.approx(1.7)
+        assert node.paper_config.thrust_from_norm
     finally:
         if node is not None:
             node.destroy_node()

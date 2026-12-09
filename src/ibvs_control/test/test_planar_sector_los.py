@@ -12,6 +12,7 @@ from ibvs_control.offline_interception import (
 )
 from ibvs_control.so3_controller import (
     OuterLoopConfig,
+    compute_inner_loop,
     compute_outer_loop,
     rodrigues,
 )
@@ -84,7 +85,7 @@ def test_both_visual_commands_match_geometric_energy_derivative(longitudinal):
         + np.asarray(CONFIG.position_gain) * position
     )
     expected_derivative = (
-        -visual_acceleration @ velocity / CONFIG.mass_kg
+        -visual_acceleration @ velocity
         - outer.omega1_b @ rate
     )
     step = 1e-6
@@ -150,3 +151,82 @@ def test_planar_sector_closes_the_existing_static_offline_case():
     assert result.hit
     assert result.safe
     assert result.reason == 'hit'
+
+
+def test_p_uses_the_shared_angular_gain_and_force_magnitude():
+    position = np.array((-12., -1., -2.))
+    args = (position, (0.2, -0.1, 0.3), -position, (1., 0., 0.), np.eye(3))
+    baseline = compute_outer_loop(*args, CONFIG)
+    config = replace(CONFIG, c_omega=1.7, thrust_from_norm=True)
+    outer = compute_outer_loop(*args, config)
+    inner = compute_inner_loop(outer, np.eye(3), config, 10.0)
+    assert outer.omega1_b == pytest.approx(1.7 * baseline.omega1_b)
+    baseline_inner = compute_inner_loop(baseline, np.eye(3), CONFIG, 10.0)
+    assert inner.omega2_b == pytest.approx(1.7 * baseline_inner.omega2_b)
+    desired_force = config.mass_kg * (
+        outer.acceleration_d_e + np.array((0., 0., config.gravity_m_s2))
+    )
+    assert inner.thrust_n == pytest.approx(min(
+        np.linalg.norm(desired_force), config.thrust_max_n,
+    ))
+    assert outer.thrust_n == pytest.approx(inner.thrust_n)
+    error_skew = outer.attitude_d_b_to_e.T - outer.attitude_d_b_to_e
+    error = 0.5 * error_skew[[2, 0, 1], [1, 2, 0]]
+    assert inner.omega2_b == pytest.approx(-config.c_omega * error)
+
+
+@pytest.mark.parametrize('rate_limit', (0.05, 3.0))
+@pytest.mark.parametrize('norm_thrust', (False, True))
+def test_p_full_energy_derivative_retains_execution_residuals(rate_limit, norm_thrust):
+    config = replace(CONFIG, c_omega=1.7, thrust_from_norm=norm_thrust)
+    position = np.array((-3.0, -0.4, -0.2))
+    velocity = np.array((0.8, -0.3, 0.2))
+    rotation = rodrigues((0., 1., 0.), 0.2)
+    drag = np.array((-0.1, 0.05, 0.0))
+    outer = compute_outer_loop(
+        position, velocity, -position, rotation[:, 0], rotation, config,
+        drag_force_e=drag,
+    )
+    inner = compute_inner_loop(outer, rotation, config, rate_limit,
+                               drag_force_e=drag)
+    acceleration = (
+        np.array((0., 0., -config.gravity_m_s2))
+        + inner.thrust_n / config.mass_kg * rotation[:, 2] + drag / config.mass_kg
+    )
+    rate_error = np.array((0.01, -0.02, 0.03))
+    rate = inner.omega_d_b + rate_error
+    desired_rate = np.array((0.02, -0.04, 0.01))
+    desired_rate_b = rotation.T @ outer.attitude_d_b_to_e @ desired_rate
+    attitude_error = -inner.omega2_b / config.c_omega
+    w = (outer.omega1_b + inner.omega2_b) / config.c_omega
+    expected = (
+        -(config.k1 + config.v_c / np.linalg.norm(position))
+        * position @ (np.asarray(config.position_gain) * position)
+        - outer.z2_e @ (np.asarray(config.velocity_gain) * outer.z2_e)
+        - w @ inner.omega_d_b
+        + outer.z2_e @ (acceleration - outer.acceleration_d_e)
+        - w @ rate_error - attitude_error @ desired_rate_b
+    )
+
+    def candidate(p, v, r, rd):
+        z2 = v + (config.k1 + config.v_c / np.linalg.norm(p)) * p
+        return (
+            potential(p, r)
+            + 0.5 * p @ (np.asarray(config.position_gain) * p)
+            + 0.5 * z2 @ z2 + 0.5 * np.trace(np.eye(3) - rd.T @ r)
+        )
+
+    step = 1e-6
+    values = [candidate(
+        position + h * velocity, velocity + h * acceleration,
+        rotation @ rodrigues(rate, h * np.linalg.norm(rate)),
+        outer.attitude_d_b_to_e
+        @ rodrigues(desired_rate, h * np.linalg.norm(desired_rate)),
+    ) for h in (-step, step)]
+    assert (values[1] - values[0]) / (2.0 * step) == pytest.approx(expected, abs=1e-7)
+
+
+@pytest.mark.parametrize('gain', (0., -1., math.inf, math.nan))
+def test_p_angular_gain_must_be_finite_and_positive(gain):
+    with pytest.raises(ValueError, match='c_omega'):
+        replace(CONFIG, c_omega=gain).validate()

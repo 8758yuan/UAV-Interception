@@ -5,8 +5,11 @@ controller:
   velocity_gain: [20.0, 20.0, 20.0]
   # 该低速P2离线基准的恒定接近速度分量(m/s)，必须为正。
   v_c: 0.1
-  # 允许的视线偏角(deg)；内部使用k_b=1-cos(angle)。
-  safe_los_angle_deg: 60.0
+  # P模式使用纵向半角，k_b=sin(angle)；命令行--los-model conic可对照H基线。
+  planar_sector: true
+  safe_los_angle_deg: 52.4
+  c_omega: 1.0
+  thrust_from_norm: false
   # 仿真质量(kg)，应与被控模型一致。
   mass_kg: 2.0
   # 最大推力(N)与归一化悬停推力，需成套标定。

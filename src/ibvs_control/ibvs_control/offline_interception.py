@@ -1,4 +1,4 @@
-"""Deterministic offline closed-loop simulation for P2 controller tuning."""
+"""Deterministic offline PS-LOS interception and explicit H comparison."""
 
 import argparse
 from dataclasses import asdict, dataclass
@@ -105,6 +105,8 @@ def simulate_interception(
             hit = True
             reason = 'hit'
             break
+        if step == total_steps:
+            break
 
         los_e = -p_r / distance_m
         if step % outer_period_steps == 0:
@@ -185,26 +187,43 @@ def simulate_interception(
     )
 
 
-def default_controller_config() -> OuterLoopConfig:
-    """Return the default paper-controller tuning used offline."""
+def default_controller_config(
+    *, planar_sector: bool = True, thrust_from_norm: bool = False,
+) -> OuterLoopConfig:
+    """Use P guidance by default, retaining the low-speed plant and gains."""
     return OuterLoopConfig(
         k1=0.02,
         velocity_gain=(20.0, 20.0, 20.0),
         v_c=0.1,
-        k_b=1.0 - math.cos(math.radians(60.0)),
+        k_b=(math.sin(math.radians(52.4)) if planar_sector
+             else 1.0 - math.cos(math.radians(60.0))),
         mass_kg=2.0,
         thrust_max_n=26.9784,
+        planar_sector=planar_sector,
+        thrust_from_norm=thrust_from_norm,
     )
 
 
 def main(args: Sequence[str] = None) -> int:
     """Run the default offline case and print a machine-readable report."""
-    parser = argparse.ArgumentParser(description='Run the P2 offline intercept')
+    parser = argparse.ArgumentParser(description='Run offline PS-LOS interception')
     parser.add_argument('--duration-s', type=float, default=40.0)
+    parser.add_argument('--los-model', choices=('planar_sector', 'conic'),
+                        default='planar_sector')
+    parser.add_argument('--paper-thrust-norm', action='store_true',
+                        help='Use P equation (21) norm thrust (experimental)')
     options = parser.parse_args(args)
     simulation = OfflineSimulationConfig(duration_s=options.duration_s)
-    result = simulate_interception(default_controller_config(), simulation)
-    print(json.dumps(asdict(result), indent=2, sort_keys=True))
+    controller = default_controller_config(
+        planar_sector=options.los_model == 'planar_sector',
+        thrust_from_norm=options.paper_thrust_norm,
+    )
+    result = simulate_interception(controller, simulation)
+    thrust_model = ('norm' if controller.planar_sector and controller.thrust_from_norm
+                    else 'projection')
+    print(json.dumps({'los_model': options.los_model, 'thrust_model': thrust_model,
+                      **asdict(result)},
+                     indent=2, sort_keys=True))
     return 0 if result.safe else 1
 
 

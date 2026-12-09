@@ -19,6 +19,8 @@ class OuterLoopConfig:
     planar_sector selects P's longitudinal barrier and lateral centering.
     k_b is sin(longitudinal half-angle) for PS-LOS, or 1-cos(cone angle)
     for the H baseline.
+    c_omega is P's shared LOS/attitude gain. thrust_from_norm explicitly
+    selects P's force-norm thrust; projection remains the platform default.
     """
 
     k1: float
@@ -30,15 +32,17 @@ class OuterLoopConfig:
     position_gain: tuple[float, float, float] = (1.0, 1.0, 1.0)
     v_c: float = 0.5
     planar_sector: bool = False
+    c_omega: float = 1.0
+    thrust_from_norm: bool = False
 
     def validate(self) -> None:
         """Reject nonphysical gains and limits."""
         positive = (
-            self.k1, self.k_b, self.mass_kg, self.v_c,
+            self.k1, self.k_b, self.mass_kg, self.v_c, self.c_omega,
         )
         if not all(math.isfinite(value) and value > 0.0 for value in positive):
             raise ValueError(
-                'k1, k_b, mass_kg, and v_c must be positive'
+                'k1, k_b, mass_kg, v_c, and c_omega must be positive'
             )
         position_gain = _vector3(self.position_gain, 'position_gain')
         if np.any(position_gain <= 0.0):
@@ -72,7 +76,7 @@ class OuterLoopResult:
 
 @dataclass(frozen=True)
 class InnerLoopResult:
-    """Paper (23), (26), and (28) evaluated at the current attitude."""
+    """Current-attitude H/P body rates and physically bounded thrust."""
 
     omega2_b: np.ndarray
     omega_d_b: np.ndarray
@@ -177,11 +181,12 @@ def compute_outer_loop(
     z2 = v_r - velocity_d
     projection = np.eye(3) - np.outer(n_t, n_t)
     visual_direction = projection @ visual_gradient
+    visual_weight = 1.0 if config.planar_sector else config.mass_kg
     acceleration_d = (
         velocity_d_dot
         - np.asarray(config.velocity_gain) * z2
         - np.asarray(config.position_gain) * p_r
-        + config.mass_kg / camera_distance_m * visual_direction
+        + visual_weight / camera_distance_m * visual_direction
         + a_target
     )
     gravity = np.array((0.0, 0.0, -config.gravity_m_s2))
@@ -190,7 +195,10 @@ def compute_outer_loop(
 
     n_f = rotation[:, 2]
     attitude_d = rotation_between(n_f, n_fd) @ rotation
-    raw_thrust_n = float(n_f @ desired_force)
+    raw_thrust_n = float(
+        np.linalg.norm(desired_force) if config.planar_sector and config.thrust_from_norm
+        else n_f @ desired_force
+    )
     thrust_n = min(max(raw_thrust_n, 0.0), config.thrust_max_n)
     # Exact camera-LOS rotation gradient, including the fixed lever arm.
     los_rotation_gradient = (
@@ -205,8 +213,9 @@ def compute_outer_loop(
         (config.k1 + config.v_c / distance_m)
         * np.cross(camera_offset_e, n_t) / reference_depth_m
     )
+    los_rate_gain = config.c_omega if config.planar_sector else 1.0
     omega1_b = rotation.T @ (
-        los_rotation_gradient + reference_rate_e
+        los_rate_gain * los_rotation_gradient + reference_rate_e
     )
     return OuterLoopResult(
         z1=z1,
@@ -229,11 +238,11 @@ def compute_inner_loop(
     drag_force_e: Sequence[float] = (0.0, 0.0, 0.0),
 ) -> InnerLoopResult:
     """
-    Evaluate the 200 Hz part of Algorithm 1 using paper equations.
+    Evaluate the 200 Hz H or P attitude loop at the current attitude.
 
     The 50 Hz outer-loop values ``a_d``, ``R_d`` and ``omega_1`` are held
-    between updates.  The current attitude is used here for equations (23)
-    and (26), before the norm saturation in equations (28)-(29).
+    between updates. P uses -c_omega*z_omega with the half-vex error;
+    H retains its original rate law. Both use the same physical saturation.
     """
     config.validate()
     rotation = _rotation3(attitude_b_to_e, 'attitude_b_to_e')
@@ -242,6 +251,8 @@ def compute_inner_loop(
         outer.attitude_d_b_to_e,
         rotation,
     )
+    if config.planar_sector:
+        omega2_b *= 0.5 * config.c_omega
     raw_rate_b = outer.omega1_b + omega2_b
     omega_d_b = combine_and_saturate_rates(
         outer.omega1_b,
@@ -253,7 +264,10 @@ def compute_inner_loop(
     desired_force = (
         config.mass_kg * (outer.acceleration_d_e - gravity) - drag
     )
-    raw_thrust_n = float(rotation[:, 2] @ desired_force)
+    raw_thrust_n = float(
+        np.linalg.norm(desired_force) if config.planar_sector and config.thrust_from_norm
+        else rotation[:, 2] @ desired_force
+    )
     thrust_n = min(max(raw_thrust_n, 0.0), config.thrust_max_n)
     return InnerLoopResult(
         omega2_b=omega2_b,

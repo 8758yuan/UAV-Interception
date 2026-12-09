@@ -199,7 +199,10 @@ def test_paper_design_parameters_have_one_configuration_source() -> None:
     controller = design['vision_interception_coordinator']['ros__parameters']
     observer = design['paper_state_observer']['ros__parameters']
     assert set(controller) == {
+        'target_altitude_m',
         'paper_k1',
+        'paper_c_omega',
+        'paper_thrust_from_norm',
         'velocity_gain',
         'v_c',
         'position_gain',

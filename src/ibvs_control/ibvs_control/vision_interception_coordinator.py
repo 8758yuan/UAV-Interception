@@ -111,6 +111,8 @@ class VisionInterceptionCoordinator(OffboardTakeoff):
             mass_kg=self._float_parameter('mass_kg'),
             thrust_max_n=self._float_parameter('thrust_max_n'),
             planar_sector=True,
+            c_omega=self._float_parameter('paper_c_omega'),
+            thrust_from_norm=bool(self.get_parameter('paper_thrust_from_norm').value),
         )
         self.paper_config.validate()
         drag_coefficients = np.asarray(
@@ -417,6 +419,8 @@ class VisionInterceptionCoordinator(OffboardTakeoff):
         self.declare_parameter('actuator_minimum_fraction', 0.15)
         self.declare_parameter('safe_los_angle_deg', 52.4)
         self.declare_parameter('paper_k1', 0.05)
+        self.declare_parameter('paper_c_omega', 1.0)
+        self.declare_parameter('paper_thrust_from_norm', False)
         self.declare_parameter('velocity_gain', [0.8, 0.8, 3.0])
         self.declare_parameter('v_c', 0.5)
         self.declare_parameter('position_gain', [0.05, 0.05, 1.0])

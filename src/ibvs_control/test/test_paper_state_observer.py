@@ -18,7 +18,8 @@ from ibvs_control.paper_state_observer import (
     ObserverConfig,
     ObserverNoise,
     PaperStateObserver,
-    _appendix_delta_quaternion_matrix,
+    _delta_quaternion_matrix,
+    _quaternion_bias_jacobian,
     _quaternion_to_rotation,
     _rotation_derivatives,
 )
@@ -152,17 +153,43 @@ def test_stationary_imu_prediction_preserves_mean_and_is_finite() -> None:
     assert np.linalg.eigvalsh(result.covariance)[0] >= -1e-12
 
 
-def test_quaternion_recurrence_matches_appendix_c_matrix() -> None:
+@pytest.mark.parametrize('omega', ((0., 0., 0.), (0.1, -0.2, 0.3), (8., -12., 6.)))
+def test_quaternion_recurrence_matches_paper_p_exact_increment(omega) -> None:
     observer = _initialized_observer()
-    omega = np.array((0.1, -0.2, 0.3))
-    dt_s = 0.01
-    expected = _appendix_delta_quaternion_matrix(omega, dt_s) @ np.array(
-        (1.0, 0.0, 0.0, 0.0)
-    )
-    expected /= np.linalg.norm(expected)
+    omega = np.asarray(omega)
+    dt_s = 0.05
+    angle = np.linalg.norm(omega) * dt_s
+    expected = np.r_[math.cos(angle / 2.0),
+                     0.5 * dt_s * np.sinc(angle / (2.0 * math.pi)) * omega]
     result = observer.predict(omega, (0.0, 0.0, GRAVITY), dt_s)
-    assert result.state.q == pytest.approx(expected)
+    assert result.state.q == pytest.approx(expected, abs=1e-14)
     assert np.linalg.norm(result.state.q) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize('omega', (
+    (0., 0., 0.), (1e-10, -2e-10, 3e-10), (8., -12., 6.),
+))
+def test_exact_quaternion_bias_jacobian_matches_finite_difference(omega):
+    q = np.array((0.8, 0.2, -0.3, 0.4))
+    q /= np.linalg.norm(q)
+    omega = np.asarray(omega)
+    step = 1e-5
+    numerical = np.column_stack([
+        (_delta_quaternion_matrix(omega - step * axis, 0.05) @ q
+         - _delta_quaternion_matrix(omega + step * axis, 0.05) @ q)
+        / (2.0 * step)
+        for axis in np.eye(3)
+    ])
+    assert _quaternion_bias_jacobian(q, omega, 0.05) == pytest.approx(
+        numerical, abs=1e-10,
+    )
+
+
+def test_exact_quaternion_increment_is_consistent_under_substeps():
+    omega = np.array((2.0, -3.0, 1.0))
+    whole = _delta_quaternion_matrix(omega, 0.05)
+    split = np.linalg.matrix_power(_delta_quaternion_matrix(omega, 0.005), 10)
+    assert split == pytest.approx(whole, abs=1e-14)
 
 
 def test_velocity_quaternion_block_matches_equation_49() -> None:

@@ -714,7 +714,7 @@ class PaperStateObserver:
         omega_b = gyro - b_gyr
         specific_force_b = accel - b_acc
         r_b_to_e = _quaternion_to_rotation(q)
-        delta_matrix = _appendix_delta_quaternion_matrix(omega_b, dt_s)
+        delta_matrix = _delta_quaternion_matrix(omega_b, dt_s)
         acceleration_e = r_b_to_e @ specific_force_b + self._gravity
         v_r_new = v_r + acceleration_e * dt_s
         p_r_new = p_r + 0.5 * (v_r + v_r_new) * dt_s
@@ -727,7 +727,7 @@ class PaperStateObserver:
         F = np.eye(STATE_DIM)
         G = np.zeros((STATE_DIM, PROCESS_NOISE_DIM))
         F[Q_SLICE, Q_SLICE] = delta_matrix
-        f_q_b_gyr = _appendix_quaternion_bias_jacobian(q, dt_s)
+        f_q_b_gyr = _quaternion_bias_jacobian(q, omega_b, dt_s)
         F[Q_SLICE, GYRO_BIAS_SLICE] = f_q_b_gyr
         G[Q_SLICE, 0:3] = f_q_b_gyr
         F[P_R_SLICE, V_R_SLICE] = np.eye(3) * dt_s
@@ -750,38 +750,52 @@ class PaperStateObserver:
         return predicted, transform @ F, transform @ G
 
 
-def _appendix_delta_quaternion_matrix(
+def _delta_quaternion_matrix(
     omega_b: np.ndarray,
     dt_s: float,
 ) -> np.ndarray:
-    """Return Appendix C M(delta-q) for equation (44)."""
-    x, y, z = 0.5 * omega_b * dt_s
+    """Right-multiply q by P equation (28)'s exact body-rate increment."""
+    half_angle = 0.5 * float(np.linalg.norm(omega_b)) * dt_s
+    scalar = math.cos(half_angle)
+    x, y, z = 0.5 * dt_s * np.sinc(half_angle / math.pi) * omega_b
     return np.array(
         (
-            (1.0, -x, -y, -z),
-            (x, 1.0, z, -y),
-            (y, -z, 1.0, x),
-            (z, y, -x, 1.0),
+            (scalar, -x, -y, -z),
+            (x, scalar, z, -y),
+            (y, -z, scalar, x),
+            (z, y, -x, scalar),
         ),
         dtype=float,
     )
 
 
-def _appendix_quaternion_bias_jacobian(
+def _quaternion_bias_jacobian(
     q: np.ndarray,
+    omega_b: np.ndarray,
     dt_s: float,
 ) -> np.ndarray:
-    """Return equation (45), F(q_k,b_gyr[k-1])."""
-    q0, q1, q2, q3 = q
-    return 0.5 * dt_s * np.array(
-        (
-            (q1, q2, q3),
-            (-q0, q3, -q2),
-            (-q3, -q0, q1),
-            (q2, -q1, -q0),
-        ),
-        dtype=float,
+    """Differentiate q times the exact increment with respect to gyro bias."""
+    half_step = 0.5 * dt_s
+    vector = half_step * omega_b
+    half_angle = float(np.linalg.norm(vector))
+    sinc = float(np.sinc(half_angle / math.pi))
+    # The value at zero is the analytic limit, not a motion threshold.
+    curvature = (
+        -1.0 / 3.0 if half_angle == 0.0
+        else (math.cos(half_angle) - sinc) / half_angle**2
     )
+    increment_jacobian = half_step * np.vstack((
+        -sinc * vector,
+        sinc * np.eye(3) + curvature * np.outer(vector, vector),
+    ))
+    q0, q1, q2, q3 = q
+    left_product = np.array((
+        (q0, -q1, -q2, -q3),
+        (q1, q0, -q3, q2),
+        (q2, q3, q0, -q1),
+        (q3, -q2, q1, q0),
+    ))
+    return -left_product @ increment_jacobian
 
 
 def _quaternion_to_rotation(q: np.ndarray) -> np.ndarray:
